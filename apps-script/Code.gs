@@ -3637,6 +3637,7 @@ function rsvReadResRows_(sh) {
         name: String(v[RSV_COL.name - 1] || '').trim(), qty: rsvToNum_(v[RSV_COL.qty - 1]),
         status: String(v[RSV_COL.status - 1] || '').trim(), shipped: String(v[RSV_COL.shipped - 1] || '').trim(),
         key: String(v[RSV_COL.mailKey - 1] || ''), memo: String(v[RSV_COL.memo - 1] || ''),
+        created: v[RSV_COL.created - 1],
       };
     });
 }
@@ -3740,6 +3741,9 @@ function rsvFindPoRows(rows, po) {
   return rows.filter(function (r) {
     if (!r.name || /\|foc/.test(r.key) || /^FOC/.test(r.memo || '')) return false; // FOC 행은 발주서 비교 대상 아님
     if (r.key.indexOf(key) === 0) return true;
+    // 발주일보다 60일 넘게 앞서 등록된 행은 같은 차수 이름이어도 다른 발주 (업체가 차수 번호를 다시 쓰는 경우)
+    var rd = rsvToDate_(r.created, po.poDate || null), pd = po.poDate instanceof Date ? po.poDate : null;
+    if (rd && pd && (pd - rd) / 86400000 > 60) return false;
     var rc = rsvCompanyNorm(r.company);
     var sameCompany = !rc || !pc || rc.indexOf(pc) >= 0 || pc.indexOf(rc) >= 0 ||
       rsvMatchCompany(po.company, [r.company], RSV_CONFIG.COMPANY_ALIASES) === r.company; // 영문 업체명 별칭
