@@ -3735,25 +3735,27 @@ function rsvPlanFoc(company, po, inventory, rules) {
  */
 function rsvFindPoRows(rows, po) {
   var key = 'po:' + po.poNo + '|';
-  var hasRound = /\d+차/.test(po.purpose);
+  var noPo = /^NOPO_/.test(po.poNo);
   var pc = rsvCompanyNorm(po.company);
-  // 메일키가 있는 행 + (차수가 있으면) 같은 용도·비슷한 업체명 행을 모두 — 일부 행에만 메일키가 있어도 나머지를 놓치지 않게
+  // PO No. 기준: 메일키가 같은 PO 이거나, 용도(G)에 PO No. 를 적었거나, 비고(N)에 'PO <번호>' 가 있는 행만 같은 발주
+  //  (업체·차수 이름이 같아도 PO No. 가 다르면 새 발주 — 업체가 차수 번호를 다시 쓰는 경우가 있음)
+  //  발주서에 PO No. 가 없을 때(임시 번호 NOPO_)만 같은 업체·같은 차수로 찾는다
   return rows.filter(function (r) {
     if (!r.name || /\|foc/.test(r.key) || /^FOC/.test(r.memo || '')) return false; // FOC 행은 발주서 비교 대상 아님
     if (r.key.indexOf(key) === 0) return true;
-    // 발주일보다 60일 넘게 앞서 등록된 행은 같은 차수 이름이어도 다른 발주 (업체가 차수 번호를 다시 쓰는 경우)
-    var rd = rsvToDate_(r.created, po.poDate || null), pd = po.poDate instanceof Date ? po.poDate : null;
-    if (rd && pd && (pd - rd) / 86400000 > 60) return false;
     var rc = rsvCompanyNorm(r.company);
     var sameCompany = !rc || !pc || rc.indexOf(pc) >= 0 || pc.indexOf(rc) >= 0 ||
       rsvMatchCompany(po.company, [r.company], RSV_CONFIG.COMPANY_ALIASES) === r.company; // 영문 업체명 별칭
-    // 용도(G)에 PO No. 를 적었거나 비고(N)에 'PO <번호>' 가 있으면 같은 발주 (사람이 용도를 고친 경우)
-    if (!/^NOPO_/.test(po.poNo) && (r.purpose === po.poNo || (r.memo || '').indexOf('PO ' + po.poNo) >= 0)) return true;
-    // PO No. 없이 임시 번호(NOPO_)로 먼저 들어온 같은 차수 발주
-    if (/^po:NOPO_/.test(r.key) && sameCompany && rsvRoundKey_(r.purpose + ' ' + r.memo) != null &&
-      rsvRoundKey_(r.purpose + ' ' + r.memo) === rsvRoundKey_(po.purpose)) return true;
-    if (!hasRound || r.purpose !== String(po.purpose).trim()) return false;
-    return sameCompany;
+    var round = rsvRoundKey_(r.purpose + ' ' + r.memo);
+    if (!noPo) {
+      if (r.purpose === po.poNo || (r.memo || '').indexOf('PO ' + po.poNo) >= 0) return true;
+      // PO No. 없이 임시 번호(NOPO_)로 먼저 들어온 같은 차수 발주에 이번에 번호가 붙어 온 경우
+      return /^po:NOPO_/.test(r.key) && sameCompany && round != null && round === rsvRoundKey_(po.purpose);
+    }
+    // PO No. 없는 발주서: 같은 업체·같은 용도(차수). 발주일보다 60일 넘게 앞서 등록된 행은 다른 발주
+    var rd = rsvToDate_(r.created, po.poDate || null), pd = po.poDate instanceof Date ? po.poDate : null;
+    if (rd && pd && (pd - rd) / 86400000 > 60) return false;
+    return /\d+차/.test(po.purpose) && r.purpose === String(po.purpose).trim() && sameCompany;
   });
 }
 
