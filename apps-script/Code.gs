@@ -2961,6 +2961,8 @@ function rsvImportMail_(opts) {
   var q = RSV_CONFIG.MAIL_QUERY + (after ? ' after:' + Math.floor(after.getTime() / 1000) : '');
   var seen = rsvMailSeen_();
   var threads = opts.threads || GmailApp.search(q, 0, 50);
+  var win = String(RSV_CONFIG.MAIL_QUERY).match(/newer_than:(\d+)d/);
+  var oldest = win ? new Date(Date.now() - Number(win[1]) * 86400000) : null;
   if (!threads.length) return none;
 
   var processed = {}; // 이번 실행에서 이미 처리한 PO (같은 첨부가 답장 메일에 또 붙은 경우)
@@ -2973,6 +2975,9 @@ function rsvImportMail_(opts) {
     th.getMessages().forEach(function (msg) {
       if (opts.msgIds && opts.msgIds.indexOf(msg.getId()) < 0) return;
       if (!opts.force && seen[msg.getId()]) return;
+      // 검색 기간(newer_than)보다 오래된 메일은 읽지 않음 — 스레드에 새 답장이 오면 옛 메일도 같이 딸려 오는데,
+      // 처리 기록(30일)이 지워진 뒤라면 한 달 전 첨부를 새 발주로 다시 등록하게 됨
+      if (!opts.force && oldest && msg.getDate() < oldest) return;
       if (!opts.force && !rsvSenderAllowed_(msg.getFrom())) return;
       var msgTouched = false, msgOk = true;
       msg.getAttachments().forEach(function (att) {
