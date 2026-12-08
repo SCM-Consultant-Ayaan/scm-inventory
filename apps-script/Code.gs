@@ -721,6 +721,14 @@ function rsvRunAllocation_(opts) {
     var n = last - RSV_CONFIG.FIRST_ROW + 1;
     var values = sh.getRange(RSV_CONFIG.FIRST_ROW, 1, n, RSV_LAST_COL).getValues();
     var inventory = rsvReadInventory_(ss);
+    // 안전장치: [재고관리] 현재고가 대부분 오류(#N/A·로드 중)면 재고 0 으로 보고 전부 홀딩으로 내리게 되므로 이번 재계산은 건너뜀
+    var chk = inventory.__bad || { total: 0, bad: 0 };
+    if (chk.total >= 5 && chk.bad / chk.total >= 0.3) {
+      var why = '[재고관리] 현재고(F) ' + chk.bad + '/' + chk.total + '개가 오류(#N/A·로드 중) — 재계산을 건너뜀 ([상품 마스터 시트]·[이지어드민 재고_RD] 확인)';
+      rsvWarnOnce_(why);
+      rsvToast_('⚠ ' + why);
+      return { conversions: [], bundles: [] };
+    }
     var now = new Date();
 
     var rows = values.map(function (v, i) { return rsvRowFromValues_(v, RSV_CONFIG.FIRST_ROW + i); });
@@ -2726,10 +2734,12 @@ function rsvReadInventory_(ss) {
   var sh = ss.getSheetByName(RSV_CONFIG.INV_SHEET);
   var last = sh.getLastRow();
   var v = sh.getRange(4, 1, Math.max(last - 3, 1), 16).getValues(); // A~P
-  var map = {};
+  var map = {}, total = 0, bad = 0;
   v.forEach(function (r) {
     var name = String(r[4] || '').trim(); // E
     if (!name || map[name]) return;
+    total++;
+    if (typeof r[5] !== 'number' && /^#|로드|loading/i.test(String(r[5]).trim())) bad++; // #N/A · #REF! · 로드 중...
     var inbound = [];
     [[10, 11], [12, 13], [14, 15]].forEach(function (p) { // K/L, M/N, O/P
       var d = rsvToDate_(r[p[0]], null), q = rsvToNum_(r[p[1]]);
@@ -2738,6 +2748,8 @@ function rsvReadInventory_(ss) {
     map[name] = { barcode: String(r[0] || '').trim(), stock: rsvToNum_(r[5]), inbound: inbound,
       avail: rsvToNum_(r[7]), category: String(r[2] || '').trim() }; // H 가용재고, C 카테고리(단종·운영 종료 확인)
   });
+  // 현재고(F)가 오류인 상품 수 (IMPORTRANGE 로딩 중 등) — 재계산이 이걸 보고 멈춤
+  Object.defineProperty(map, '__bad', { value: { total: total, bad: bad }, enumerable: false });
   return map;
 }
 
