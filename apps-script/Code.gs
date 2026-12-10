@@ -185,7 +185,7 @@ var RSV_CONFIG = {
   // 토큰은 코드에 넣지 말고 [프로젝트 설정 → 스크립트 속성]에 SLACK_BOT_TOKEN(xoxb-…) 또는 SLACK_WEBHOOK_URL 로 저장.
   SLACK_CHANNEL: 'C08MB21A4DD',
   // 세금계산서 발행 요청: 이 업체 행이 '출고 완료'가 되면 (마지막 변경 후 TAX_REQUEST_QUIET_MIN 분 뒤) 차수별로 묶어 슬랙에 요청
-  TAX_REQUEST_COMPANIES: ['뷰릿지'],
+  TAX_REQUEST_COMPANIES: [], // 자동 요청 끔 (세금계산서 발행 자동화로 대체). 다시 켜려면 ['뷰릿지']
   TAX_REQUEST_CHANNEL: '',                                   // 비우면 SLACK_CHANNEL
   TAX_REQUEST_MENTIONS: ['U07MZUZRLH5', 'U0C1HDSU5NJ', 'U0C348KV24E'], // J Kim · [SCM] 신동현 · 추가 1명
   TAX_REQUEST_QUIET_MIN: 30,
