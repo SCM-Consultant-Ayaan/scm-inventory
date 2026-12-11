@@ -3020,12 +3020,19 @@ function rsvImportMail_(opts) {
           if (existing.length) {
             var lines = po.lines.map(function (ln) {
               var prod = rsvResolveProduct(ln, products);
-              return { name: prod.name || ln.name, barcode: prod.barcode || '', qty: ln.qty, sourceRow: ln.sourceRow, memo: ln.memo };
+              return { name: prod.name || ln.name, barcode: prod.barcode || '', qty: ln.qty, sourceRow: ln.sourceRow, memo: ln.memo, price: ln.price };
             });
             var diff = rsvDiffPo(existing, lines, RSV_CONFIG);
-            if (!diff.length) { rsvWriteLog_(msg, fname, '변경 없음: 이미 등록된 발주와 수량 동일 · PO ' + po.poNo + ' · ' + po.purpose); return; }
-            var req = rsvCreateChangeRequest_(po, diff, msg, fname, existing);
+            // 수량 외 변경(비고·단가): 비고는 바로 고치고, 단가는 거래명세서용으로 기억 → 슬랙에 알림
+            var other = rsvDiffPoExtra(existing, lines, rsvInvoiceStoredPrices_(po.poNo));
+            other.forEach(function (o) { o.rows.forEach(function (r) { sh.getRange(r.row, RSV_COL.memo).setValue(o.newRowMemo[r.row]); }); });
             try { rsvInvoiceRemember_(po, existing[0].company, products, msg.getId()); } catch (e) { /* 단가 기억 실패는 무시 */ }
+            if (other.length) {
+              rsvNotifyPoEdit_(po, existing[0].company, other, msg, fname, !diff.length);
+              rsvWriteLog_(msg, fname, '비고·단가 변경 ' + other.length + '건 반영 · PO ' + po.poNo + ' · ' + po.purpose);
+            }
+            if (!diff.length) { if (!other.length) rsvWriteLog_(msg, fname, '변경 없음: 이미 등록된 발주와 수량·비고·단가 동일 · PO ' + po.poNo + ' · ' + po.purpose); return; }
+            var req = rsvCreateChangeRequest_(po, diff, msg, fname, existing);
             try { var b2b2 = rsvB2BUpsert_(po, existing[0].company, msg); if (b2b2) rsvWriteLog_(msg, fname, b2b2); } catch (e) { /* 무시 */ }
             if (req.dup) { rsvWriteLog_(msg, fname, '건너뜀: 같은 내용의 변경요청 ' + req.id + ' 승인 대기 중'); return; }
             changes++;
@@ -3810,6 +3817,61 @@ function rsvDiffPo(existing, lines, cfg) {
     });
   });
   return out;
+}
+
+/**
+ * 수량 외 변경 (순수 함수): 비고·단가. existing: 시트 행(rsvFindPoRows), lines: 새 발주서 품목, oldPrices: 기억된 단가 {상품명: 단가}
+ * 반환: [{name, memo:[이전, 새], price:[이전, 새], rows:[행], newRowMemo:{행번호: 새 비고(N)}}]
+ *  비고(N)는 'PO …' 처럼 스크립트가 붙인 앞부분은 두고 발주서 비고 부분만 비교·교체한다.
+ */
+function rsvDiffPoExtra(existing, lines, oldPrices) {
+  var out = [];
+  var isTag = function (seg) { return /^PO\s/.test(seg) || /^업체:/.test(seg); };
+  lines.forEach(function (l) {
+    var rows = existing.filter(function (r) { return r.name === l.name; });
+    if (!rows.length) return;
+    var item = { name: l.name, rows: [], newRowMemo: {} };
+    var newMemo = String(l.memo || '').trim();
+    rows.forEach(function (r) {
+      var segs = String(r.memo || '').split(/\s*\/\s*/).filter(String);
+      var tags = segs.filter(isTag), old = segs.filter(function (x) { return !isTag(x); }).join(' / ');
+      if (old === newMemo) return;
+      item.memo = item.memo || [old, newMemo];
+      item.rows.push(r);
+      item.newRowMemo[r.row] = tags.concat(newMemo ? [newMemo] : []).join(' / ');
+    });
+    var op = oldPrices ? oldPrices[l.name] : null, np = l.price || 0;
+    if (oldPrices && op != null && Number(op) !== Number(np)) item.price = [op, np];
+    if (item.memo || item.price) out.push(item);
+  });
+  return out;
+}
+
+/** [거래명세서_발급]에 기억된 그 PO 단가 {상품명: 단가} (없으면 null) */
+function rsvInvoiceStoredPrices_(poNo) {
+  var sh = SpreadsheetApp.getActive().getSheetByName(RSV_CONFIG.INVOICE_LOG_SHEET);
+  if (!sh || sh.getLastRow() < 2) return null;
+  var v = sh.getRange(2, 1, sh.getLastRow() - 1, RSV_INV.prices).getValues();
+  for (var i = 0; i < v.length; i++) {
+    if (String(v[i][0]) !== poNo) continue;
+    try { return JSON.parse(v[i][RSV_INV.prices - 1] || '{}'); } catch (e) { return null; }
+  }
+  return null;
+}
+
+/** 수정 발주서의 비고·단가 변경 알림 (반영 완료 · 승인 필요 없음) */
+function rsvNotifyPoEdit_(po, company, other, msg, fname, qtySame) {
+  try {
+    var head = ':pencil2: *발주서 수정본 · 비고/단가 변경 ' + other.length + '건 반영*' + (qtySame ? ' (수량 변경 없음)' : ' (수량 변경은 별도 승인 요청)') +
+      ' · ' + po.purpose + ' / ' + (company || po.company) + '\n• PO ' + po.poNo + ' · 상세는 스레드에 :point_down:';
+    var detail = other.map(function (o) {
+      var parts = [];
+      if (o.memo) parts.push('비고 \'' + (o.memo[0] || '빈칸') + '\' → \'' + (o.memo[1] || '빈칸') + '\'');
+      if (o.price) parts.push('단가 ' + rsvFmtNum_(o.price[0]) + ' → *' + rsvFmtNum_(o.price[1]) + '*');
+      return '• ' + o.name.replace(/^로지킴\s*/, '') + ' — ' + parts.join(' · ');
+    }).join('\n') + '\n메일: ' + (msg ? msg.getSubject() : '') + ' / ' + fname + '\n_비고는 시트(N열)에 바로 고쳤고, 단가는 거래명세서에 반영됩니다 (이미 발급된 명세서는 다음 갱신 때 다시 만들어짐)_';
+    rsvPostSlackThreaded_(head, detail);
+  } catch (e) { rsvWarnOnce_('발주서 수정본 슬랙 알림 실패: ' + e.message); }
 }
 
 function rsvChangeSheet_() {
@@ -6258,5 +6320,5 @@ function rsvFixDailyAverages() {
 
 // 로컬 테스트(Node)용. Apps Script 에서는 무시된다.
 if (typeof module !== 'undefined') {
-  module.exports = { rsvFindPoRows: rsvFindPoRows, rsvDiffPo: rsvDiffPo, rsvSortOrder: rsvSortOrder, rsvSortPlan: rsvSortPlan, rsvShipSchedule: rsvShipSchedule, rsvScheduleCompanies: rsvScheduleCompanies, rsvScheduleRounds: rsvScheduleRounds, rsvManualGroups: rsvManualGroups, rsvPlanFoc: rsvPlanFoc, rsvOverdueTargets: rsvOverdueTargets, rsvLedgerMatches: rsvLedgerMatches, rsvParseShipReply: rsvParseShipReply, rsvIsShipDoneReply: rsvIsShipDoneReply, rsvShipAlertTargets: rsvShipAlertTargets, rsvPickPurchaseOrder: rsvPickPurchaseOrder, rsvPoCatalog: rsvPoCatalog, rsvTranslateLines: rsvTranslateLines, rsvColumnLetter_: rsvColumnLetter_, rsvAllocate: rsvAllocate, rsvPlanBundles: rsvPlanBundles, rsvParsePurchaseOrder: rsvParsePurchaseOrder, rsvXlsxGrids: rsvXlsxGrids, rsvResolveProduct: rsvResolveProduct, rsvToDate_: rsvToDate_, RSV_CONFIG: RSV_CONFIG };
+  module.exports = { rsvFindPoRows: rsvFindPoRows, rsvDiffPo: rsvDiffPo, rsvDiffPoExtra: rsvDiffPoExtra, rsvSortOrder: rsvSortOrder, rsvSortPlan: rsvSortPlan, rsvShipSchedule: rsvShipSchedule, rsvScheduleCompanies: rsvScheduleCompanies, rsvScheduleRounds: rsvScheduleRounds, rsvManualGroups: rsvManualGroups, rsvPlanFoc: rsvPlanFoc, rsvOverdueTargets: rsvOverdueTargets, rsvLedgerMatches: rsvLedgerMatches, rsvParseShipReply: rsvParseShipReply, rsvIsShipDoneReply: rsvIsShipDoneReply, rsvShipAlertTargets: rsvShipAlertTargets, rsvPickPurchaseOrder: rsvPickPurchaseOrder, rsvPoCatalog: rsvPoCatalog, rsvTranslateLines: rsvTranslateLines, rsvColumnLetter_: rsvColumnLetter_, rsvAllocate: rsvAllocate, rsvPlanBundles: rsvPlanBundles, rsvParsePurchaseOrder: rsvParsePurchaseOrder, rsvXlsxGrids: rsvXlsxGrids, rsvResolveProduct: rsvResolveProduct, rsvToDate_: rsvToDate_, RSV_CONFIG: RSV_CONFIG };
 }
