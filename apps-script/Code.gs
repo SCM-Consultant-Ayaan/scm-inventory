@@ -2252,6 +2252,8 @@ function rsvShowInvoiceMailDialog_(t, queue) {
     '<label>참조 (CC)</label><input type="text" id="cc" value="' + esc(cc) + '">' +
     '<label>제목</label><input type="text" id="su" value="' + esc(subject) + '">' +
     '<label>본문</label><textarea id="bo">' + esc(body) + '</textarea>' +
+    '<label>추가 첨부 <span class="g" style="font-weight:normal">(내 PC 파일 · 거래명세서 PDF와 함께 · 합계 20MB까지)</span></label>' +
+    '<input type="file" id="fx" multiple onchange="addF(this)"><div id="fl" style="margin-top:4px;line-height:1.7"></div>' +
     '<div style="margin-top:12px"><button id="s" onclick="go()">📧 보내기</button><button id="c" onclick="skip()">' + (queue.length ? '이 건 건너뛰기' : '취소') + '</button>' +
     '<span id="m" style="margin-left:6px"></span></div>' +
     '<script>var P=' + payload + ';' +
@@ -2264,19 +2266,27 @@ function rsvShowInvoiceMailDialog_(t, queue) {
     'list.forEach(function(c){if(P.cur&&c.id===P.cur.id)return;C[c.id]=c;var o=document.createElement("option");o.value=c.id;o.textContent=c.label;sel.appendChild(o);});' +
     'sel.value=C[keep]?keep:sel.value;qm.textContent=list.length+"개 찾음";})' +
     '.withFailureHandler(function(e){qm.textContent="⚠ "+e.message;}).rsvInvoiceMailCandidates($("q").value);}srch();' +
-    'function go(){var m=document.getElementById("m");' +
+    'var F=[],RD=0;function fsz(n){return n>1048576?(n/1048576).toFixed(1)+"MB":Math.ceil(n/1024)+"KB";}' +
+    'function showF(){$("fl").innerHTML="";F.forEach(function(f,i){var d=document.createElement("div");d.textContent="📎 "+f.name+" ("+fsz(f.size)+") ";' +
+    'var x=document.createElement("a");x.href="#";x.textContent="빼기";x.onclick=function(){F.splice(i,1);showF();return false;};d.appendChild(x);$("fl").appendChild(d);});}' +
+    'function addF(inp){[].forEach.call(inp.files,function(file){var tot=F.reduce(function(s,f){return s+f.size;},0)+file.size;' +
+    'if(tot>20*1048576){alert("추가 첨부는 합계 20MB까지예요: "+file.name);return;}RD++;var r=new FileReader();' +
+    'r.onload=function(){F.push({name:file.name,type:file.type,size:file.size,b64:String(r.result).split(",")[1]});RD--;showF();};' +
+    'r.onerror=function(){RD--;alert("파일을 못 읽었어요: "+file.name);};r.readAsDataURL(file);});inp.value="";}' +
+    'function go(){var m=document.getElementById("m");if(RD){m.textContent="첨부 파일 읽는 중… 잠시 후 다시 누르세요";return;}' +
     'var d={t:P.t,fileId:P.fileId,msgId:$("mm").value,to:document.getElementById("to").value,cc:document.getElementById("cc").value,' +
-    'subject:document.getElementById("su").value,body:document.getElementById("bo").value,queue:P.queue};' +
+    'subject:document.getElementById("su").value,body:document.getElementById("bo").value,queue:P.queue,' +
+    'extra:F.map(function(f){return {name:f.name,type:f.type,b64:f.b64};})};' +
     'if(!d.msgId&&!d.to.trim()){m.textContent="받는 사람을 입력하세요";return;}' +
     'if(P.zero.length&&!confirm("⚠ 0원(무상) 품목이 있어요. 그대로 보낼까요?\\n\\n- "+P.zero.join("\\n- ")))return;' +
-    'if(!confirm("이 내용으로 보낼까요?\\n"+(d.msgId?"선택한 메일에 전체 답장\\n받는 사람: "+d.to:"받는 사람: "+d.to)+"\\n제목: "+d.subject))return;' +
+    'if(!confirm("이 내용으로 보낼까요?\\n"+(d.msgId?"선택한 메일에 전체 답장\\n받는 사람: "+d.to:"받는 사람: "+d.to)+"\\n제목: "+d.subject+"\\n첨부: 거래명세서 PDF"+(F.length?" + 추가 "+F.length+"개 ("+F.map(function(f){return f.name;}).join(", ")+")":"")))return;' +
     'document.getElementById("s").disabled=true;m.textContent="보내는 중…";' +
     'google.script.run.withSuccessHandler(function(r){m.textContent=r;if(!P.queue.length)setTimeout(function(){google.script.host.close()},1500);})' +
     '.withFailureHandler(function(e){document.getElementById("s").disabled=false;m.textContent="⚠ 실패: "+e.message;}).rsvSendInvoiceMail(d);}' +
     'function skip(){document.getElementById("c").disabled=true;google.script.run.withSuccessHandler(function(){if(!P.queue.length)google.script.host.close();})' +
     '.rsvInvoiceMailCancel(P.t,P.queue);}' +
     '</script>';
-  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(640).setHeight(620),
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(640).setHeight(700),
     '📧 거래명세서 메일 보내기 — ' + info.company);
 }
 
@@ -2337,13 +2347,13 @@ function rsvGmailReply_(orig, to, cc, subject, body, blob) {
     '',
     wrap(b64(body)),
   ].filter(function (x, i) { return x !== '' || i >= 7; });
-  if (blob) {
+  (Array.isArray(blob) ? blob : blob ? [blob] : []).forEach(function (blob) {
     lines.push('--' + bd,
       'Content-Type: ' + (blob.getContentType() || 'application/pdf') + '; name="' + enc(blob.getName()) + '"',
       'Content-Disposition: attachment; filename="' + enc(blob.getName()) + '"',
       'Content-Transfer-Encoding: base64', '',
       wrap(Utilities.base64Encode(blob.getBytes())));
-  }
+  });
   lines.push('--' + bd + '--');
   var raw = Utilities.base64EncodeWebSafe(Utilities.newBlob(lines.join('\r\n')).getBytes());
   var res = UrlFetchApp.fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
@@ -2395,13 +2405,17 @@ function rsvSendInvoiceMail(d) {
   rsvAssertAllowed_();
   var step = function (label, fn) { try { return fn(); } catch (e) { throw new Error(label + ' 실패: ' + e.message); } };
   var blob = step('PDF 변환', function () { return rsvInvoicePdfBlob_(d.fileId); });
-  var opts = { attachments: [blob] };
+  // 확인 창에서 추가로 고른 파일 (내 PC)
+  var extra = (d.extra || []).map(function (f) {
+    return Utilities.newBlob(Utilities.base64Decode(f.b64), f.type || 'application/octet-stream', f.name);
+  });
+  var opts = { attachments: [blob].concat(extra) };
   if (RSV_CONFIG.INVOICE_MAIL_FROM_NAME) opts.name = RSV_CONFIG.INVOICE_MAIL_FROM_NAME;
   if (d.msgId) {
     // 답장은 원래 제목(Re: …) 그대로 — 제목을 바꾸면 Gmail 이 다른 대화로 나눔
     // replyAll 은 마지막 메일을 내가 보냈으면 나에게 답장하고 상대를 참조로 넣음 → 확인 창의 받는 사람·참조로 직접 답장
     var orig = step('답장할 메일 찾기', function () { return GmailApp.getMessageById(d.msgId); });
-    step('메일 답장', function () { rsvGmailReply_(orig, d.to, d.cc, d.subject, d.body, blob); });
+    step('메일 답장', function () { rsvGmailReply_(orig, d.to, d.cc, d.subject, d.body, [blob].concat(extra)); });
   } else {
     if (String(d.cc || '').trim()) opts.cc = d.cc;
     step('메일 발송', function () { GmailApp.sendEmail(d.to, d.subject, d.body, opts); });
@@ -2420,7 +2434,7 @@ function rsvSendInvoiceMail(d) {
   var values = sh.getRange(RSV_CONFIG.FIRST_ROW, 1, last - RSV_CONFIG.FIRST_ROW + 1, RSV_EXTRA_LAST_COL).getValues();
   var rows = rsvInvoiceGroupRows_(values, d.t), now = new Date();
   rows.forEach(function (r) { sh.getRange(r, RSV_COL.mailSend, 1, 3).setValues([[true, d.subject, now]]); });
-  var msg = '✅ 보냄 (' + rows.length + '행 표시)';
+  var msg = '✅ 보냄 (' + rows.length + '행 표시' + (extra.length ? ' · 추가 첨부 ' + extra.length + '개' : '') + ')';
   if (d.queue && d.queue.length) rsvShowInvoiceMailDialog_(d.queue[0], d.queue.slice(1));
   return msg;
 }
