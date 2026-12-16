@@ -1250,14 +1250,17 @@ function rsvSyncInvoices_(opts) {
       }
     });
     // 업체명(F) 링크: 발급된 묶음의 행은 그 파일로, 날짜가 바뀌어 아직 발급 전인 행은 링크 해제
-    var urlByKey = {};
+    var urlByKey = {}, linked = {};
     keep.forEach(function (x) { urlByKey[x.key] = x.url; });
+    // 링크는 같은 묶음(명세서)의 맨 위 행 하나에만 — 나머지 행은 링크 해제
+    var topRow = {};
+    rows.forEach(function (x) { var k = rsvInvoiceGroupKey(x); if (!topRow[k] || x.row < topRow[k]) topRow[k] = x.row; });
     rows.forEach(function (x) {
       var key = rsvInvoiceGroupKey(x);
       var c = res.getRange(x.row, RSV_COL.company), text = String(c.getDisplayValue() || x.company);
       if (!text) return;
       var b = SpreadsheetApp.newRichTextValue().setText(text);
-      if (urlByKey[key]) b.setLinkUrl(urlByKey[key]);
+      if (urlByKey[key] && topRow[key] === x.row && !linked[key]) { b.setLinkUrl(urlByKey[key]); linked[key] = true; }
       c.setRichTextValue(b.build());
     });
     log.getRange(ri + 2, RSV_INV.fileId).setValue(JSON.stringify(keep));
