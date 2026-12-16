@@ -125,8 +125,8 @@ var RSV_CONFIG = {
   // 패킹리스트 소비기한: 로트(유통기한)별 재고 시트가 있으면 빠른 로트부터 출고 수량만큼 나눠 적음.
   //  시트 머리글에 상품명(또는 바코드·연동코드) · 유통기한 · 수량(정상재고/재고/수량) 이 있으면 됨 (한 줄 = 한 로트)
   PACKING_LOT_SHEET: '상품별 소비기한',
-  INVOICE_ROOT_FOLDER_ID: '1gYWMNxOv2M4vZqhy8z2-BEIHTFiPAYQn',     // [00. B2B 발주] — 07_글로벌에 업체 폴더가 없을 때만 여기 저장
-  // 거래명세서·패킹리스트 저장 위치: [07_글로벌]/<업체 폴더>/03 발주/[거래유형/]YY년 M월(출고월)/[차수 폴더]
+  INVOICE_ROOT_FOLDER_ID: '1gYWMNxOv2M4vZqhy8z2-BEIHTFiPAYQn',     // [18_SCM > 01. 발주 > 00. B2B 발주] — 거래명세서·패킹리스트 저장: <업체>/YY년 M월
+  // (예전 저장 위치 07_글로벌 — 지금은 쓰지 않음. 업체 폴더는 00. B2B 발주 아래에서 찾음)
   DOC_ROOT_FOLDER_ID: '1zsQV2vxctKEbWcdMYx4szNQIytXti1md',
   // 업체명(일부) → 07_글로벌 업체 폴더 이름에 들어 있는 글자
   DOC_PARTNER_KEYWORDS: {
@@ -292,7 +292,7 @@ function rsvOnOpen() {
       .addItem('📑 거래명세서 지금 발급 (사용 예정일 D-2 · 날짜/수량 바뀐 건)', 'rsvIssueInvoicesNow')
       .addItem('📑 선택한 셀의 묶음 거래명세서 발급', 'rsvIssueSelectedInvoices')
       .addItem('📧 선택한 셀의 거래명세서 메일 보내기', 'rsvMailSelectedInvoices')
-      .addItem('📁 발급된 거래명세서를 업체 폴더(03 발주/월)로 옮기기', 'rsvMoveIssuedInvoices')
+      .addItem('📁 발급된 거래명세서를 00. B2B 발주/업체/월 폴더로 옮기기', 'rsvMoveIssuedInvoices')
       .addItem('🧾 선택한 행 세금계산서 발행 요청 (슬랙)', 'rsvTaxRequestSelected'))
     .addSubMenu(ui.createMenu('🚚 출고 확인')
       .addItem('슬랙 답글 지금 확인 (출고완료 · 취소 · 변경 승인)', 'rsvCheckSlackNow')
@@ -1028,7 +1028,7 @@ function rsvIssueSelectedInvoices() {
       if (po.indexOf('mn:') === 0) { rsvInvoiceRememberManual_(po, rowsByPo[po], !!known[po], targets[po]); return; }
       if (known[po]) return;
       if (rsvInvoiceRecoverPo_(po, rowsByPo[po].created, rowsByPo[po].company)) return;
-      // 발주서 메일을 못 찾은 예전 PO: 수기 건처럼 같은 업체 최근 발주서 단가·SHIP TO 로 (없는 단가는 입력 창)
+      // 메일·드라이브 둘 다에서 발주서를 못 찾은 예전 PO: 수기 건처럼 같은 업체 최근 발주서 단가·SHIP TO 로 (없는 단가는 입력 창)
       rsvInvoiceRememberManual_(po, rowsByPo[po], false, targets[po]);
       notes.push(po);
     } catch (e) { errors.push((po.indexOf('mn:') === 0 ? rowsByPo[po].purpose : po) + ': ' + e.message); }
@@ -1038,7 +1038,7 @@ function rsvIssueSelectedInvoices() {
   errors = errors.concat(r.errors);
   var msg = (r.issued ? '거래명세서 ' + r.issued + '건 발급: ' + r.names.join(', ') : '발급된 거래명세서 없음') +
     (skipped ? ' · 업체명·용도가 비어 있는 행 ' + skipped + '개 제외' : '') + (excluded ? ' · 발급 제외 업체(' + RSV_CONFIG.INVOICE_EXCLUDE.join('·') + ') ' + excluded + '행' : '') +
-    (notes.length ? ' · ℹ 발주서 메일 없음 → 같은 업체 최근 발주 단가·SHIP TO 로 발급: ' + notes.join(', ') : '') + (errors.length ? ' · ⚠ ' + errors.join(' / ') : '');
+    (notes.length ? ' · ℹ 발주서를 메일·드라이브에서 못 찾음 → 같은 업체 최근 발주 단가·SHIP TO 로 발급 (단가 확인 필요): ' + notes.join(', ') : '') + (errors.length ? ' · ⚠ ' + errors.join(' / ') : '');
   try { SpreadsheetApp.getUi().alert('📑 거래명세서 발급', msg.replace(/ · /g, '\n'), SpreadsheetApp.getUi().ButtonSet.OK); } catch (e) { rsvToast_(msg); }
 }
 
@@ -1131,15 +1131,21 @@ function rsvLatestPrices(recs, names) {
   return { prices: prices, shipTo: shipTo, missing: names.filter(function (n) { return prices[n] == null; }) };
 }
 
-/** 기억된 정보가 없는 PO: 등록일 앞뒤 메일에서 발주서 첨부를 찾아 단가·SHIP TO 를 기억. 찾으면 true */
-function rsvInvoiceRecoverPo_(poNo, created, company) {
+/**
+ * 기억된 정보가 없는 PO: 발주서를 찾아 단가·SHIP TO 를 기억. 찾으면 true
+ *  1) 등록일 앞뒤 메일의 발주서 첨부 (MAIL_QUERY 의 "최근 N일" 조건은 빼고 날짜 범위로만 찾는다 — 예전 PO 도 찾도록)
+ *  2) 메일에 없으면 드라이브에서 파일명에 PO No. 가 들어간 발주서 엑셀/구글 시트 (opts.mailOnly 면 생략)
+ */
+function rsvInvoiceRecoverPo_(poNo, created, company, opts) {
+  opts = opts || {};
   var d = rsvToDate_(created, null) || new Date();
-  var after = new Date(d.getTime() - 3 * 86400000), before = new Date(d.getTime() + 3 * 86400000);
-  var q = RSV_CONFIG.MAIL_QUERY + ' after:' + Math.floor(after.getTime() / 1000) + ' before:' + Math.floor(before.getTime() / 1000);
+  var after = new Date(d.getTime() - 3 * 86400000), before = new Date(d.getTime() + 4 * 86400000);
+  var base = String(RSV_CONFIG.MAIL_QUERY).replace(/\b(newer_than|older_than):\S+/g, '').replace(/\s+/g, ' ').trim();
+  var q = base + ' after:' + Math.floor(after.getTime() / 1000) + ' before:' + Math.floor(before.getTime() / 1000);
   var products = rsvReadProducts_(SpreadsheetApp.getActive());
-  var threads = GmailApp.search(q, 0, 15), started = Date.now();
+  var threads = GmailApp.search(q, 0, 20), started = Date.now();
   for (var t = 0; t < threads.length; t++) {
-    if (Date.now() - started > 40000) break; // 너무 오래 걸리면 포기 (창이 멈춘 것처럼 보이지 않게)
+    if (Date.now() - started > 40000) break; // 너무 오래 걸리면 다음 단계로 (창이 멈춘 것처럼 보이지 않게)
     var msgs = threads[t].getMessages();
     for (var m = msgs.length - 1; m >= 0; m--) {
       var atts = msgs[m].getAttachments();
@@ -1154,6 +1160,50 @@ function rsvInvoiceRecoverPo_(poNo, created, company) {
         return true;
       }
     }
+  }
+  if (opts.mailOnly) return false;
+  return rsvInvoiceRecoverPoFromDrive_(poNo, company, products);
+}
+
+/** 드라이브에서 파일명에 PO No. 가 들어간 발주서(엑셀·구글 시트)를 찾아 단가·SHIP TO 를 기억. 찾으면 true */
+function rsvInvoiceRecoverPoFromDrive_(poNo, company, products) {
+  var key = String(poNo || '').trim();
+  if (key.length < 6) return false; // 너무 짧으면 엉뚱한 파일이 걸림
+  // 공유 드라이브까지 찾도록 Drive API 로 검색 (DriveApp.searchFiles 는 공유 드라이브 파일이 빠질 수 있음)
+  var found = [];
+  try {
+    var q = "name contains '" + key.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "' and trashed = false";
+    var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files?q=' + encodeURIComponent(q) +
+      '&corpora=allDrives&includeItemsFromAllDrives=true&supportsAllDrives=true&pageSize=50&fields=' +
+      encodeURIComponent('files(id,name,mimeType,modifiedTime)'), {
+      headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true,
+    });
+    if (res.getResponseCode() >= 300) return false;
+    found = JSON.parse(res.getContentText()).files || [];
+  } catch (e) { return false; }
+  var files = [];
+  found.forEach(function (f) {
+    var name = String(f.name).normalize('NFC');
+    var isSheet = f.mimeType === MimeType.GOOGLE_SHEETS, isXls = /\.(xlsx|xls|xlsm)$/i.test(name);
+    if (!isSheet && !isXls) return;
+    if (/거래명세|명세표|패킹|invoice|packing/i.test(name) || /\b(PL|CI)\b/.test(name)) return; // 발주서가 아닌 서류
+    files.push({ id: f.id, isSheet: isSheet, score: (/발주|PO|purchase/i.test(name) ? 0 : 1), at: new Date(f.modifiedTime).getTime() || 0 });
+  });
+  // 이름에 "발주"·"PO" 가 있는 파일 먼저, 같으면 최근 것 먼저
+  files.sort(function (x, y) { return x.score - y.score || y.at - x.at; });
+  var started = Date.now();
+  for (var i = 0; i < files.length && i < 6; i++) {
+    if (Date.now() - started > 40000) break;
+    try {
+      var grids = files[i].isSheet
+        ? SpreadsheetApp.openById(files[i].id).getSheets().map(function (s) { return s.getDataRange().getValues(); })
+        : rsvAttachmentToGrids_(DriveApp.getFileById(files[i].id).getBlob());
+      var po = rsvPickPurchaseOrder(grids);
+      if (!po || po.poNo !== poNo) continue;
+      rsvTranslateLines(po, rsvPoCatalog(grids));
+      rsvInvoiceRemember_(po, company, products, '');
+      return true;
+    } catch (e) { /* 다음 파일 */ }
   }
   return false;
 }
@@ -1232,7 +1282,7 @@ function rsvSyncInvoices_(opts) {
           try { file = rsvReplaceDriveFile_(g.old.fileId, blob); } catch (e) { file = null; }
           keep = keep.filter(function (x) { return x !== g.old; });
         }
-        // 저장 폴더: 07_글로벌/<업체>/03 발주/YY년 M월(출고월) — 못 찾으면 예전 [00. B2B 발주]
+        // 저장 폴더: 00. B2B 발주/<업체>/YY년 M월(발급월)
         var docFolder = null;
         try { docFolder = rsvDocFolder_(company, buyer.name, inv.date, g.rows[0].purpose + ' ' + poNo, poLabel.replace(/-\d+$/, '')); } catch (e) { docFolder = null; }
         if (!file) {
@@ -1271,7 +1321,7 @@ function rsvSyncInvoices_(opts) {
 }
 
 /** [거래명세서_발급] F열 → 발급 기록 [{key, fileId, url, name, sig, items}] (예전 버전의 파일 ID 한 개도 읽음) */
-/** 메뉴: 이미 발급된 거래명세서 파일을 07_글로벌/<업체>/03 발주/YY년 M월 로 옮김 (파일명 앞 YYMMDD = 출고일) */
+/** 메뉴: 이미 발급된 거래명세서 파일을 00. B2B 발주/<업체>/YY년 M월 로 옮김 (파일명 앞 YYMMDD = 발급일) */
 function rsvMoveIssuedInvoices() {
   rsvAssertAllowed_();
   var sh = rsvInvoiceSheet_(), last = sh.getLastRow();
@@ -1289,7 +1339,7 @@ function rsvMoveIssuedInvoices() {
         if (!m) { fail.push(file.getName() + ' (파일명에 날짜 없음)'); return; }
         var label = m[4].replace(/-\d+$/, '');
         var folder = rsvDocFolder_(company, '', '20' + m[1] + '-' + m[2] + '-' + m[3], label + ' ' + po, label);
-        if (!folder) { fail.push(file.getName() + ' (07_글로벌에 업체 폴더 없음)'); return; }
+        if (!folder) { fail.push(file.getName() + ' (업체 폴더를 정할 수 없음)'); return; }
         var ps = file.getParents();
         while (ps.hasNext()) if (ps.next().getId() === folder.getId()) { same++; return; }
         file.moveTo(folder);
@@ -1835,38 +1885,28 @@ function rsvDocChildren_(folder) {
 }
 
 /**
- * 거래명세서·패킹리스트를 저장할 폴더. [07_글로벌]/<업체>/03 발주/[유형/]YY년 M월(출고월)
- *  월 폴더가 없으면 만들고, 그 안에 차수(예: 26-15차)·PO 이름이 들어간 폴더가 있으면 그 폴더에 넣는다.
- *  업체 폴더를 못 찾으면 null (호출한 쪽에서 예전 [00. B2B 발주] 폴더로)
+ * 거래명세서·패킹리스트를 저장할 폴더: [18_SCM > 01. 발주 > 00. B2B 발주]/<업체>/YY년 M월(발급·출고월)
+ *  업체 폴더는 상호(거래업체정보) 또는 업체명(F)·별칭과 비슷한 폴더를 쓰고, 없으면 상호로 만든다. 월 폴더도 없으면 만든다.
+ *  (올리브영 발주서로 만드는 거래명세서도 같은 규칙 — 00. B2B 발주/주식회사 홍천엠엔티/YY년 M월)
  */
 function rsvDocFolder_(company, buyerName, date, hint, poLabel) {
-  if (!RSV_CONFIG.DOC_ROOT_FOLDER_ID) return null;
   var month = rsvDocMonthName(date);
-  if (!month) return null;
-  var root = DriveApp.getFolderById(RSV_CONFIG.DOC_ROOT_FOLDER_ID);
-  var kids = rsvDocChildren_(root);
-  var pi = rsvPickPartnerFolder(kids.map(function (f) { return f.getName(); }), company, buyerName, RSV_CONFIG.DOC_PARTNER_KEYWORDS);
-  if (pi < 0) return null;
-  var folder = kids[pi];
-  kids = rsvDocChildren_(folder);
-  var names = kids.map(function (f) { return f.getName(); });
-  if (rsvPickDocChild(names, 'order') < 0) {
-    var ri = rsvPickDocChild(names, 'region', hint);
-    if (ri >= 0) { folder = kids[ri]; kids = rsvDocChildren_(folder); names = kids.map(function (f) { return f.getName(); }); }
+  if (!month || !RSV_CONFIG.INVOICE_ROOT_FOLDER_ID) return null;
+  var root = DriveApp.getFolderById(RSV_CONFIG.INVOICE_ROOT_FOLDER_ID);
+  var want = [rsvCompanyNorm(buyerName), rsvCompanyNorm(company)];
+  Object.keys(RSV_CONFIG.INVOICE_COMPANY_ALIASES || {}).forEach(function (k) {
+    if (String(company || '').indexOf(k) >= 0) want.push(rsvCompanyNorm(RSV_CONFIG.INVOICE_COMPANY_ALIASES[k]));
+  });
+  want = want.filter(function (w) { return w && w.length >= 2; });
+  if (!want.length) return null;
+  var partner = null, it = root.getFolders();
+  while (it.hasNext() && !partner) {
+    var f = it.next(), n = rsvCompanyNorm(String(f.getName()).replace(/주시회사/g, '주식회사'));
+    if (n && want.some(function (w) { return n.indexOf(w) >= 0 || w.indexOf(n) >= 0; })) partner = f;
   }
-  var oi = rsvPickDocChild(names, 'order');
-  folder = oi >= 0 ? kids[oi] : folder.createFolder('03 발주');
-  kids = rsvDocChildren_(folder); names = kids.map(function (f) { return f.getName(); });
-  var ti = rsvPickDocChild(names, 'type', hint);
-  if (ti >= 0) { folder = kids[ti]; kids = rsvDocChildren_(folder); names = kids.map(function (f) { return f.getName(); }); }
-  var mi = rsvPickDocChild(names, 'month', month);
-  folder = mi >= 0 ? kids[mi] : folder.createFolder(month);
-  if (mi >= 0) {
-    kids = rsvDocChildren_(folder);
-    var ci = rsvPickDocChild(kids.map(function (f) { return f.getName(); }), 'round', [rsvDocRound(hint), poLabel]);
-    if (ci >= 0) folder = kids[ci];
-  }
-  return folder;
+  if (!partner) partner = root.createFolder(String(buyerName || company).trim());
+  var m = partner.getFoldersByName(month);
+  return m.hasNext() ? m.next() : partner.createFolder(month);
 }
 
 /** 파일이 folder 에 없으면 옮긴다 (실패해도 무시) */
@@ -1947,9 +1987,9 @@ function rsvBuildInvoiceBlob_(inv, buyer, shipTo, poNo, fname) {
       sh.getRange('P' + r).setValue(l.qty);
       sh.getRange('R' + r).setValue(l.price);
       sh.getRange('S' + r).setFormula('=P' + r + '*R' + r);
-      sh.getRange('U' + r).setFormula(taxed ? '=ROUND(S' + r + '*0.1,0)' : '=0');
+      sh.getRange('U' + r).setFormula(taxed ? '=ROUNDDOWN(S' + r + '*0.1,0)' : '=0'); // 세액 원 단위 버림
       supply += l.qty * l.price;
-      tax += taxed ? Math.round(l.qty * l.price * 0.1) : 0;
+      tax += taxed ? Math.floor(l.qty * l.price * 0.1) : 0;
     });
     sh.getRange('P' + totalRow).setFormula('=SUM(P' + first + ':Q' + lastLine + ')');
     sh.getRange('S' + totalRow).setFormula('=SUM(S' + first + ':T' + lastLine + ')');
@@ -2197,7 +2237,7 @@ function rsvShowInvoiceMailDialog_(t, queue) {
   // 메일 PO 인데 발주 메일 ID 를 아직 모르면 (기능 전 등록 건) 메일에서 찾아 기억
   if (!msgId && t.id.indexOf('mn:') !== 0 && !/^#/.test(t.id)) {
     try {
-      if (rsvInvoiceRecoverPo_(t.id, info.created, info.company)) {
+      if (rsvInvoiceRecoverPo_(t.id, info.created, info.company, { mailOnly: true })) {
         var lg = rsvInvoiceSheet_();
         lg.getRange(2, 1, lg.getLastRow() - 1, RSV_INV.msgId).getValues().forEach(function (r) {
           if (String(r[0]) === t.id && r[RSV_INV.msgId - 1]) msgId = String(r[RSV_INV.msgId - 1]);
