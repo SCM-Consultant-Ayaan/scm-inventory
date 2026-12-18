@@ -426,6 +426,10 @@ function rsvImportBySubject() {
   });
   if (!best) { ui.alert('📥 다시 가져오기', '제목에 "' + title + '" 이(가) 들어간 메일 중 엑셀 첨부가 있는 메일을 못 찾았어요.', ui.ButtonSet.OK); return; }
   var m = best.msg;
+  // 아직 시트에 없는 발주면: 등록 전에 업체·상품·수량·단가를 고칠 수 있는 확인 창
+  var pv = null;
+  try { pv = rsvPoPreview(m.getId()); } catch (e) { pv = null; }
+  if (pv && !pv.existing) { rsvShowPoEditDialog_(pv); return; }
   if (ui.alert('📥 이 메일로 가져올까요?', '제목: ' + m.getSubject() + '\n보낸 사람: ' + m.getFrom() + '\n날짜: ' + rsvFmtDateTime_(m.getDate()) +
     '\n첨부: ' + best.files.join(', ') + '\n\n이미 등록된 PO 면 수량을 비교해 바뀐 것만 변경요청(승인 대기)으로 올립니다.', ui.ButtonSet.OK_CANCEL) !== ui.Button.OK) return;
   RSV_IMPORT_NOTES = [];
@@ -435,6 +439,149 @@ function rsvImportBySubject() {
   rsvNotifySlack_(res.pos, rsvRunAllocation().conversions);
   ui.alert('📥 다시 가져오기 결과', (notes.length ? notes.join('\n') : '처리한 발주서가 없어요') +
     '\n\n등록 ' + res.added + '행' + (res.changes ? ' · 변경요청 ' + res.changes + '건(승인 대기)' : ''), ui.ButtonSet.OK);
+}
+
+/** 메일의 발주서 첨부를 읽어 확인 창에 보여 줄 내용 (등록하지 않음) */
+function rsvPoPreview(msgId) {
+  rsvAssertAllowed_();
+  var ss = SpreadsheetApp.getActive(), sh = ss.getSheetByName(RSV_CONFIG.RES_SHEET);
+  var msg = GmailApp.getMessageById(msgId), found = rsvPoFromMessage_(msg);
+  if (!found) throw new Error('이 메일 첨부에서 PURCHASE ORDER 양식을 못 찾았어요');
+  var po = found.po, products = rsvReadProducts_(ss);
+  var companyList = rsvCompanyList_(sh) || [];
+  var company = rsvMatchCompany(po.company, companyList.length ? companyList : null, RSV_CONFIG.COMPANY_ALIASES);
+  var inv = rsvReadInventory_(ss);
+  return {
+    msgId: msgId, fname: found.fname, subject: msg.getSubject(), from: msg.getFrom(), date: rsvFmtDateTime_(msg.getDate()),
+    poNo: po.poNo, poMissing: !!po.poMissing, purpose: po.purpose, vendor: po.company, company: company || po.company,
+    companyOk: !!company, companyList: companyList, products: Object.keys(inv),
+    existing: rsvFindPoRows(rsvReadResRows_(sh), po).length > 0,
+    lines: po.lines.map(function (ln) {
+      var prod = rsvResolveProduct(ln, products);
+      return { orig: ln.name, code: ln.code || '', name: prod.name || '', qty: ln.qty, price: ln.price || 0, memo: ln.memo || '', sourceRow: ln.sourceRow,
+        foc: /(^|[\s\/·,])(FOC|GWP)($|[\s\/·,(])/i.test(String(ln.memo || '')) };
+    }),
+  };
+}
+
+/** 메일에서 PURCHASE ORDER 양식인 첫 엑셀 첨부 → {po, fname} */
+function rsvPoFromMessage_(msg) {
+  var atts = msg.getAttachments();
+  for (var a = 0; a < atts.length; a++) {
+    var fname = String(atts[a].getName()).normalize('NFC');
+    if (!/\.(xlsx|xls|xlsm)$/i.test(fname)) continue;
+    var grids = rsvAttachmentToGrids_(atts[a]);
+    var po = rsvPickPurchaseOrder(grids);
+    if (!po || !po.lines.length) continue;
+    rsvTranslateLines(po, rsvPoCatalog(grids));
+    return { po: po, fname: fname };
+  }
+  return null;
+}
+
+/** 등록 전 확인 창: 업체·용도와 품목별 상품명·수량·단가·비고를 고친 뒤 등록 */
+function rsvShowPoEditDialog_(pv) {
+  var esc = function (s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); };
+  var rows = pv.lines.map(function (l, i) {
+    return '<tr' + (l.name ? '' : ' class="miss"') + '><td><input type="checkbox" id="u' + i + '" checked></td>' +
+      '<td><input list="pl" id="n' + i + '" value="' + esc(l.name || l.orig) + '" style="width:100%">' +
+      '<div class="g">발주서: ' + esc(l.orig) + (l.code ? ' [' + esc(l.code) + ']' : '') + (l.name ? '' : ' · <b class="r">[재고관리]에 없음 — 고르거나 그대로 등록</b>') + '</div></td>' +
+      '<td><input type="number" id="q' + i + '" value="' + esc(l.qty) + '" style="width:80px"></td>' +
+      '<td><input type="number" id="p' + i + '" value="' + esc(l.price) + '" style="width:90px" step="any"></td>' +
+      '<td><input id="m' + i + '" value="' + esc(l.memo) + '" style="width:120px"></td></tr>';
+  }).join('');
+  var payload = JSON.stringify({ msgId: pv.msgId, n: pv.lines.length, lines: pv.lines, products: pv.products }).replace(/</g, '\\u003c');
+  var html =
+    '<style>body{font-family:Arial,"Malgun Gothic",sans-serif;font-size:12px;margin:12px;color:#222}table{width:100%;border-collapse:collapse}' +
+    'td,th{padding:4px;border-bottom:1px solid #eee;vertical-align:top;text-align:left}th{background:#f1f3f4}input{padding:4px;font-size:12px;box-sizing:border-box}' +
+    '.g{color:#777;font-size:11px;margin-top:2px}.r{color:#c5221f}.miss{background:#fff4e5}label{font-weight:bold;margin-right:6px}' +
+    'button{border:0;border-radius:4px;padding:8px 14px;font-size:13px;cursor:pointer;margin-right:6px}#s{background:#1a73e8;color:#fff}#c{background:#e8eaed}</style>' +
+    '<div class="g">' + esc(pv.subject) + ' · ' + esc(pv.from) + ' · ' + esc(pv.date) + ' · 📎 ' + esc(pv.fname) + '</div>' +
+    '<div style="margin:8px 0;line-height:2.2"><label>PO No.</label>' + esc(pv.poNo) + (pv.poMissing ? ' <span class="r">(발주서에 PO No. 없음 · 임시 번호)</span>' : '') +
+    '<br><label>업체명</label><input list="cl" id="co" value="' + esc(pv.company) + '" style="width:200px">' +
+    (pv.companyOk ? '' : ' <span class="r">발주서 업체명 「' + esc(pv.vendor) + '」이 드롭다운에 없어요 — 고르거나 그대로 등록</span>') +
+    '<br><label>용도</label><input id="pu" value="' + esc(pv.purpose) + '" style="width:260px"></div>' +
+    '<datalist id="cl">' + pv.companyList.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist>' +
+    '<datalist id="pl">' + pv.products.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist>' +
+    '<table><tr><th>등록</th><th>상품명 <span class="g">([재고관리] 목록에서 고르면 재고 판정됨)</span></th><th>수량</th><th>단가(원)</th><th>비고</th></tr>' + rows + '</table>' +
+    '<div style="margin-top:10px"><button id="s" onclick="go()">✅ 이대로 등록</button><button id="c" onclick="google.script.host.close()">취소</button><span id="msg"></span></div>' +
+    '<script>var P=' + payload + ';function $(i){return document.getElementById(i);}' +
+    'function go(){var L=[],bad=[];for(var i=0;i<P.n;i++){if(!$("u"+i).checked)continue;var nm=$("n"+i).value.trim(),q=+$("q"+i).value;' +
+    'if(!nm||!(q>0)){$("msg").textContent=" "+(i+1)+"번째 줄 상품명·수량을 확인하세요";return;}' +
+    'if(P.products.indexOf(nm)<0)bad.push(nm);L.push({name:nm,qty:q,price:+$("p"+i).value||0,memo:$("m"+i).value.trim(),code:P.lines[i].code,sourceRow:P.lines[i].sourceRow});}' +
+    'if(!L.length){$("msg").textContent=" 등록할 줄이 없어요";return;}' +
+    'if(!confirm(L.length+"개 품목을 등록할까요?"+(bad.length?"\\n\\n⚠ [재고관리]에 없는 상품 "+bad.length+"개는 이름 그대로 등록돼요 (재고 판정 안 됨):\\n- "+bad.join("\\n- "):"")))return;' +
+    '$("s").disabled=true;$("msg").textContent=" 등록 중…";' +
+    'google.script.run.withSuccessHandler(function(r){$("msg").textContent=" "+r;setTimeout(function(){google.script.host.close()},1800);})' +
+    '.withFailureHandler(function(e){$("s").disabled=false;$("msg").textContent=" ⚠ "+e.message;})' +
+    '.rsvPoRegisterEdited({msgId:P.msgId,company:$("co").value.trim(),purpose:$("pu").value.trim(),lines:L});}</script>';
+  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(860).setHeight(Math.min(260 + pv.lines.length * 52, 680)),
+    '📥 발주서 등록 전 확인 — ' + (pv.company || pv.vendor));
+}
+
+/** 확인 창에서 고친 내용으로 등록 */
+function rsvPoRegisterEdited(d) {
+  rsvAssertAllowed_();
+  var ss = SpreadsheetApp.getActive(), sh = ss.getSheetByName(RSV_CONFIG.RES_SHEET);
+  var msg = GmailApp.getMessageById(d.msgId), found = rsvPoFromMessage_(msg);
+  if (!found) throw new Error('발주서 첨부를 다시 읽지 못했어요');
+  var po = found.po;
+  if (rsvFindPoRows(rsvReadResRows_(sh), po).length) throw new Error('이미 등록된 PO 예요 (' + po.poNo + ') — 창을 닫고 다시 가져오기를 하면 변경요청으로 올라가요');
+  po.purpose = d.purpose || po.purpose;
+  po.lines = d.lines.map(function (l) { return { name: l.name, code: l.code, qty: l.qty, price: l.price, memo: l.memo, sourceRow: l.sourceRow, amount: l.qty * l.price }; });
+  po.amount = po.lines.reduce(function (s, l) { return s + l.amount; }, 0);
+  var products = rsvReadProducts_(ss), inv = rsvReadInventory_(ss);
+  var companyList = rsvCompanyList_(sh) || [];
+  var company = d.company || po.company, poKey = 'po:' + po.poNo;
+  var newRows = po.lines.map(function (ln) {
+    var known = !!inv[ln.name];
+    var row = new Array(RSV_LAST_COL);
+    for (var c = 0; c < RSV_LAST_COL; c++) row[c] = '';
+    row[RSV_COL.created - 1] = rsvStartOfDay_(msg.getDate());
+    row[RSV_COL.registrant - 1] = RSV_CONFIG.MAIL_REGISTRANT;
+    row[RSV_COL.channel - 1] = RSV_CONFIG.PO_CHANNEL;
+    row[RSV_COL.company - 1] = company;
+    row[RSV_COL.purpose - 1] = po.purpose;
+    row[RSV_COL.code - 1] = /(^|[\s\/·,])(FOC|GWP)($|[\s\/·,(])/i.test(ln.memo) ? 'FOC' : (known ? inv[ln.name].barcode : ln.code) || '';
+    row[RSV_COL.name - 1] = ln.name;
+    row[RSV_COL.qty - 1] = ln.qty;
+    row[RSV_COL.memo - 1] = ['PO ' + po.poNo, known ? '' : '⚠ [재고관리]에 없는 상품 — 입력한 이름 그대로', ln.memo].filter(String).join(' / ');
+    row[RSV_COL.mailKey - 1] = poKey + '|' + ln.sourceRow;
+    row.known = known;
+    return row;
+  });
+  var foc = rsvPlanFoc(company, po, inv, RSV_CONFIG.FOC_RULES);
+  if (foc) {
+    var fr = newRows[0].slice();
+    fr[RSV_COL.code - 1] = foc.barcode || ''; fr[RSV_COL.name - 1] = foc.name; fr[RSV_COL.qty - 1] = foc.qty;
+    fr[RSV_COL.memo - 1] = 'FOC · ' + foc.note; fr[RSV_COL.mailKey - 1] = poKey + '|foc'; fr.known = true;
+    newRows.push(fr);
+  }
+  var lock = LockService.getDocumentLock();
+  lock.waitLock(30000);
+  var at;
+  try {
+    at = rsvLastDataRow_(sh) + 1;
+    if (at + newRows.length - 1 > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), newRows.length + 50);
+    newRows.forEach(function (r, i) { if (!r.known) rsvRelaxValidation_(sh.getRange(at + i, RSV_COL.name)); });
+    if (companyList.length && companyList.indexOf(company) < 0) rsvRelaxValidation_(sh.getRange(at, RSV_COL.company, newRows.length, 1));
+    sh.getRange(at, 1, newRows.length, RSV_COL.priority).setValues(newRows.map(function (r) { return r.slice(0, RSV_COL.priority); }));
+    sh.getRange(at, RSV_COL.mailKey, newRows.length, 1).setValues(newRows.map(function (r) { return [r[RSV_COL.mailKey - 1]]; }));
+  } finally { lock.releaseLock(); }
+  try { rsvInvoiceRemember_(po, company, products, msg.getId()); } catch (e) { rsvWriteLog_(msg, found.fname, '⚠ 거래명세서 정보 저장 실패: ' + e.message); }
+  try { var b2b = rsvB2BUpsert_(po, company, msg); if (b2b) rsvWriteLog_(msg, found.fname, b2b); } catch (e) { /* 무시 */ }
+  var seen = rsvMailSeen_(); seen[msg.getId()] = [Date.now(), 'ok']; rsvSaveMailSeen_(seen);
+  try {
+    var failLabel = GmailApp.getUserLabelByName(RSV_CONFIG.FAIL_LABEL); if (failLabel) msg.getThread().removeLabel(failLabel);
+    msg.getThread().addLabel(GmailApp.getUserLabelByName(RSV_CONFIG.DONE_LABEL) || GmailApp.createLabel(RSV_CONFIG.DONE_LABEL));
+  } catch (e) { /* 무시 */ }
+  var unknown = newRows.filter(function (r) { return !r.known; }).length;
+  rsvWriteLog_(msg, found.fname, '등록 ' + newRows.length + '행 (확인 창에서 수정 후) · PO ' + po.poNo + ' · ' + po.purpose +
+    (foc ? ' · FOC ' + foc.name.replace(/^로지킴\s*/, '') + ' ' + rsvFmtNum_(foc.qty) + '개' : '') +
+    (unknown ? ' · ⚠ [재고관리]에 없는 상품 ' + unknown + '건 이름 그대로' : ''));
+  rsvNotifySlack_([{ poNo: po.poNo, company: company, purpose: po.purpose, fname: found.fname, from: msg.getFrom(), firstRow: at, count: newRows.length }],
+    rsvRunAllocation({ sort: false }).conversions);
+  return '✅ ' + newRows.length + '행 등록 (' + at + '행~)' + (unknown ? ' · [재고관리]에 없는 상품 ' + unknown + '건' : '');
 }
 
 function rsvRunMailImport() {
