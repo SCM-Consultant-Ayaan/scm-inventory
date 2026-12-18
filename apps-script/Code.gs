@@ -175,6 +175,7 @@ var RSV_CONFIG = {
     'lihoo': '리호',
     'liho': '리호',          // LIHOINTERNATIONAL 등 영문 표기
     'oliveyoung': '올리브영',
+    'yesstyle': '예스스타일',
   },
 
   // 알림 받을 메일 (비우면 알림 없음). 홀딩→예약 전환, 메일 등록 결과를 보냄.
@@ -544,6 +545,20 @@ function rsvSetup() {
   rsvInstallTriggers();
   rsvRunAllocation();
   rsvToast_('설정 완료: 구조 확인 + 트리거 설치 + 재계산');
+}
+
+/** 범위의 드롭다운 규칙을 '경고만 표시'(잘못된 값 허용)로 바꾼다. 규칙이 없으면 그대로 */
+function rsvRelaxValidation_(range) {
+  var rules = range.getDataValidations();
+  var changed = false;
+  rules = rules.map(function (row) {
+    return row.map(function (r) {
+      if (!r) return r;
+      changed = true;
+      return r.copy().setAllowInvalid(true).build();
+    });
+  });
+  if (changed) range.setDataValidations(rules);
 }
 
 function rsvClearCols_(sh, col, n) {
@@ -3098,16 +3113,21 @@ function rsvImportMail_(opts) {
           }
           // 상품명을 못 찾은 품목이 있으면 등록하지 않음 (상품명 드롭다운 규칙에 걸려 행이 반쯤만 써지는 것 방지)
           var miss = po.lines.filter(function (ln) { return !rsvResolveProduct(ln, products).name; });
-          if (miss.length) throw new Error('상품명 매칭 실패 ' + miss.length + '건 (등록 안 함): ' + miss.map(function (ln) {
+          // 메뉴 '메일 제목으로 다시 가져오기'(opts.force)면 못 찾은 상품도 발주서에 적힌 이름 그대로 등록
+          if (miss.length && !opts.force) throw new Error('상품명 매칭 실패 ' + miss.length + '건 (등록 안 함 · 메뉴 "메일 제목으로 발주서 다시 가져오기"로 가져오면 입력된 이름 그대로 등록): ' + miss.map(function (ln) {
             var r = rsvResolveProduct(ln, products);
             return ln.name + (ln.code ? ' [' + ln.code + ']' : '') + (r.notInInv ? ' → 마스터 「' + r.notInInv + '」가 [재고관리]에 없음' : '');
           }).join(', ') +
             ' — [상품 마스터 시트] 한글명·영문명·바코드 확인');
           var company = rsvMatchCompany(po.company, companyList, RSV_CONFIG.COMPANY_ALIASES);
           var companyNote = (company === null && companyList) ? '업체: ' + po.company + ' (업체명 드롭다운에 없음)' : '';
-          if (company === null) company = companyList ? '' : po.company;
-          var newRows = po.lines.map(function (ln) {
+          var rawCompany = company === null && companyList && opts.force && !!po.company;
+          if (company === null) company = (companyList && !opts.force) ? '' : po.company; // 다시 가져오기면 업체명도 입력된 그대로
+          if (rawCompany) companyNote = '⚠ 업체명 드롭다운에 없음 — 발주서에 적힌 그대로';
+          var rawRows = []; // 상품명을 발주서 이름 그대로 넣은 행 (0부터)
+          var newRows = po.lines.map(function (ln, li) {
             var prod = rsvResolveProduct(ln, products);
+            if (!prod.name) rawRows.push(li);
             var row = new Array(RSV_LAST_COL);
             for (var c = 0; c < RSV_LAST_COL; c++) row[c] = '';
             row[RSV_COL.created - 1] = rsvStartOfDay_(msg.getDate());
@@ -3119,7 +3139,7 @@ function rsvImportMail_(opts) {
             row[RSV_COL.code - 1] = /(^|[\s\/·,])(FOC|GWP)($|[\s\/·,(])/i.test(String(ln.memo || '')) ? 'FOC' : (prod.barcode || '');
             row[RSV_COL.name - 1] = prod.name || ln.name;
             row[RSV_COL.qty - 1] = ln.qty;
-            row[RSV_COL.memo - 1] = ['PO ' + po.poNo, companyNote, ln.memo].filter(String).join(' / ');
+            row[RSV_COL.memo - 1] = ['PO ' + po.poNo, companyNote, prod.name ? '' : '⚠ [재고관리]에 없는 상품 — 발주서 이름 그대로', ln.memo].filter(String).join(' / ');
             row[RSV_COL.mailKey - 1] = poKey + '|' + ln.sourceRow;
             return row;
           });
@@ -3137,6 +3157,9 @@ function rsvImportMail_(opts) {
           }
           var at = rsvLastDataRow_(sh) + 1;
           if (at + newRows.length - 1 > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), newRows.length + 50);
+          // 드롭다운에 없는 값을 넣을 칸은 그 칸만 '경고만 표시'로 바꿔 둔다 (막히면 행이 반쯤만 써짐)
+          rawRows.forEach(function (i) { rsvRelaxValidation_(sh.getRange(at + i, RSV_COL.name)); });
+          if (rawCompany) rsvRelaxValidation_(sh.getRange(at, RSV_COL.company, newRows.length, 1));
           // A~O, V 만 기록 (P~U·D 는 재계산이 채움)
           sh.getRange(at, 1, newRows.length, RSV_COL.priority).setValues(newRows.map(function (r) { return r.slice(0, RSV_COL.priority); }));
           sh.getRange(at, RSV_COL.mailKey, newRows.length, 1).setValues(newRows.map(function (r) { return [r[RSV_COL.mailKey - 1]]; }));
@@ -3145,11 +3168,12 @@ function rsvImportMail_(opts) {
           try { var b2b = rsvB2BUpsert_(po, company, msg); if (b2b) rsvWriteLog_(msg, fname, b2b); } catch (e) { rsvWriteLog_(msg, fname, '⚠ 거래업체 정보 갱신 실패: ' + e.message); }
           pos.push({ poNo: po.poNo, company: company || po.company, purpose: po.purpose, fname: fname,
             from: msg.getFrom(), firstRow: at, count: newRows.length });
-          var unmatched = po.lines.filter(function (ln) { return !rsvResolveProduct(ln, products).name; }).length;
+          var unmatched = rawRows.length;
           rsvWriteLog_(msg, fname, '등록 ' + newRows.length + '행 · PO ' + po.poNo + (po.poMissing ? ' (⚠ 발주서 PO No. 칸이 비어 임시 번호)' : '') + ' · ' + po.purpose +
             (foc ? ' · FOC ' + foc.name.replace(/^로지킴\s*/, '') + ' ' + rsvFmtNum_(foc.qty) + '개' : '') +
-            (unmatched ? ' · ⚠ 상품명 매칭 실패 ' + unmatched + '건' : '') +
-            (companyNote ? ' · ⚠ 업체명 \'' + po.company + '\' 드롭다운에 없음 → F 비워둠 (COMPANY_ALIASES 에 추가)' : ''));
+            (unmatched ? ' · ⚠ [재고관리]에 없는 상품 ' + unmatched + '건은 발주서 이름 그대로 등록 (재고 판정 안 됨 · 확인 필요)' : '') +
+            (rawCompany ? ' · ⚠ 업체명 \'' + po.company + '\' 드롭다운에 없어 그대로 입력' : '') +
+            (companyNote && !rawCompany ? ' · ⚠ 업체명 \'' + po.company + '\' 드롭다운에 없음 → F 비워둠 (COMPANY_ALIASES 에 추가)' : ''));
         } catch (err) {
           if (!po && !nameOk) return; // 발주서인지도 모르는 다른 엑셀의 읽기 오류는 무시
           threadOk = false; msgOk = false; touched = true;
