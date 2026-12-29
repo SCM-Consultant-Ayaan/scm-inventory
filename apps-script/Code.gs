@@ -3960,6 +3960,8 @@ function rsvRoundKey_(purpose) {
 function rsvPlanFoc(company, po, inventory, rules) {
   var rule = (rules || []).filter(function (x) { return x.company === company; })[0];
   if (!rule || !(po.amount > 0)) return null;
+  // 발주서에 이미 FOC 줄(비고 FOC·GWP 또는 단가 0)이 있으면 업체가 FOC 를 직접 넣은 것 → 자동 할당 안 함
+  if ((po.lines || []).some(function (l) { return /(^|[^A-Za-z])(FOC|GWP)([^A-Za-z]|$)/i.test(String(l.memo || '')) || (l.qty > 0 && Number(l.price) === 0); })) return null;
   var rk = rsvRoundKey_(po.purpose), from = rsvRoundKey_(rule.from);
   if (rk == null || (from != null && rk < from)) return null;
   var budget = po.amount * rule.rate;
