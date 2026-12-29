@@ -109,7 +109,9 @@ var RSV_CONFIG = {
   // company: 업체명(F) 드롭다운 값 / from: 이 차수부터 적용 / rate: 발주 금액 대비 비율
   // choices: 우선순위 순서. 각 후보 상품군에서 [재고관리] 가용재고(H)가 가장 많은 컬러를 고르고, 수량은 카톤 단위 내림.
   //   1순위 상품군에 FOC 수량만큼 가용재고가 있는 컬러가 없으면 다음 순위로. 전부 없으면 1순위에서 가용 최다 컬러(홀딩).
-  FOC_RULES: [
+  // 뷰릿지가 발주서에 FOC 를 직접 넣어 보내서 자동 할당은 끔 (다시 켜려면 아래 FOC_RULES_OFF 내용을 FOC_RULES 로 옮김)
+  FOC_RULES: [],
+  FOC_RULES_OFF: [
     {
       company: '뷰릿지', from: '26-10차', rate: 0.05,
       choices: [
