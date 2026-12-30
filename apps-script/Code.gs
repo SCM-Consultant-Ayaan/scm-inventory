@@ -306,6 +306,7 @@ function rsvOnOpen() {
       .addItem('초기 설정 / 구조 업데이트 (+ 트리거 설치)', 'rsvSetup')
       .addItem('트리거만 다시 설치', 'rsvInstallTriggers')
       .addItem('자동화 중지 (트리거 삭제)', 'rsvRemoveTriggers')
+      .addItem('일평균(통합_일평균_산출) 지금 다시 계산', 'rsvRefreshDailyAvgNow')
       .addItem('슬랙 알림 테스트', 'rsvTestSlack')
       .addItem('승인 대기 변경요청 알림에 버튼 붙이기', 'rsvAddChangeButtons'))
     .addToUi();
@@ -384,6 +385,7 @@ function rsvRunScheduled() {
   rsvNotifySlack_(res.pos, rsvRunAllocation({ sort: idle }).conversions);
   try { rsvSyncInvoices_({}); } catch (err) { console.error('거래명세서 발급 오류', err); }
   try { rsvTaxRequestCheck_(); } catch (err) { console.error('세금계산서 발행 요청 오류', err); }
+  try { rsvRefreshDailyAvg(false); } catch (err) { console.error('일평균 계산 오류', err); }
   if (idle && RSV_CONFIG.SLACK_NOTIFY_MANUAL) {
     try { rsvNotifyManual_(); } catch (err) { console.error('수기 등록 알림 오류', err); }
   }
@@ -6557,6 +6559,112 @@ function rsvFixDailyAverages() {
   });
   SpreadsheetApp.flush();
   rsvToast_('[재고관리] B2C·B2B 일평균 수식 갱신 · 현재고 수식 ' + n + '행 (바코드까지 찾기)');
+}
+
+// =====================================================================
+// [통합_일평균_산출] 값으로 계산 (예전 시트 수식과 같은 결과 · 시트가 무거워져서 스크립트로 옮김)
+// =====================================================================
+
+/**
+ * 수불부·예약 재고 관리가 바뀌었을 때만 [통합_일평균_산출] A~N 을 다시 계산해 값으로 기록한다. 반환: 기록한 행 수 (안 바뀌었으면 0)
+ *  A 날짜 · B SKU : 수불부(일자 Q, SKU = 연동코드 B → 공급처옵션 C → 바코드 O) + B2B 출고(수불부 기간 안) 조합
+ *  C 당일 B2C(수불부 K 합) · D B2C 14일 평균(수불부에 있는 날만) · E 임계값(D×2)
+ *  F 보정 B2B (B2B 합 h → h − 0.8×max(h−E,0)) · G C+F · H G 의 14일 평균 · J 행 수 · K 수불부에 있는 행
+ *  L~N B2B 목록: [예약 재고 관리] 출고 완료 · 큐텐/Qoo10·창고이동/시딩/코스맥스/뉴앤뉴 제외 · 날짜 = 출고 예정일(없으면 사용 예정일)
+ */
+function rsvRefreshDailyAvg(force) {
+  var ss = SpreadsheetApp.getActive();
+  var out = ss.getSheetByName('통합_일평균_산출'), led = ss.getSheetByName(RSV_CONFIG.LEDGER_SHEET);
+  if (!out || !led || led.getLastRow() < 2) return 0;
+  var dayKey = function (v) { var d = rsvToDate_(v, null); return d ? rsvFmtYMD_(d) : ''; };
+  // 수불부
+  var lv = led.getRange(2, 1, led.getLastRow() - 1, 17).getValues();
+  var ledSum = {}, ledHas = {}, dates = [], fp = lv.length;
+  lv.forEach(function (r) {
+    var d = dayKey(r[16]);
+    var k = String(r[1] || '').trim() || String(r[2] || '').trim() || String(typeof r[14] === 'number' ? Math.round(r[14]) : r[14] || '').trim();
+    if (!d || !k) return;
+    var q = rsvToNum_(r[10]), key = d + '|' + k;
+    ledSum[key] = (ledSum[key] || 0) + q; ledHas[key] = true; dates.push(d);
+    fp += q;
+  });
+  if (!dates.length) return 0;
+  dates.sort();
+  var minD = dates[0], maxD = dates[dates.length - 1];
+  // B2B 목록 (예약 재고 관리)
+  var inv = ss.getSheetByName(RSV_CONFIG.INV_SHEET);
+  var skuByName = {};
+  inv.getRange(4, 1, Math.max(inv.getLastRow() - 3, 1), 5).getValues().forEach(function (r) {
+    var nm = String(r[4] || '').trim(); if (nm && skuByName[nm] == null) skuByName[nm] = String(r[0] || '').trim();
+  });
+  var res = ss.getSheetByName(RSV_CONFIG.RES_SHEET), last = rsvLastDataRow_(res), b2b = [];
+  if (last >= RSV_CONFIG.FIRST_ROW) {
+    res.getRange(RSV_CONFIG.FIRST_ROW, 1, last - RSV_CONFIG.FIRST_ROW + 1, RSV_COL.status).getValues().forEach(function (v) {
+      if (String(v[RSV_COL.status - 1]).trim() !== RSV_CONFIG.STATUS_DONE) return;
+      if (/큐텐|qoo10/i.test(String(v[RSV_COL.company - 1] || ''))) return;
+      if (/^(창고이동|시딩|코스맥스|뉴앤뉴)$/.test(String(v[RSV_COL.channel - 1] || '').trim())) return;
+      var dd = v[RSV_COL.shipDate - 1], cd = v[RSV_COL.useDate - 1];
+      var dt = dd instanceof Date ? dd : cd instanceof Date ? cd : null;
+      var sku = skuByName[String(v[RSV_COL.name - 1] || '').trim()] || '', q = rsvToNum_(v[RSV_COL.qty - 1]);
+      if (!dt || !sku || !(q > 0) || /^#/.test(sku)) return;
+      b2b.push([rsvStartOfDay_(dt), sku, q]);
+      fp += q * 7 + dt.getTime() / 86400000;
+    });
+  }
+  var fpStr = String(fp) + '|' + lv.length + '|' + b2b.length + '|' + maxD;
+  var props = PropertiesService.getScriptProperties();
+  if (!force && props.getProperty('RSV_DAILYAVG_FP') === fpStr && out.getRange('A2').getFormula() === '') return 0;
+  var b2bSum = {};
+  b2b.forEach(function (x) { var k = rsvFmtYMD_(x[0]) + '|' + x[1]; b2bSum[k] = (b2bSum[k] || 0) + x[2]; });
+  // A·B 조합
+  var keys = {};
+  Object.keys(ledHas).forEach(function (k) { keys[k] = true; });
+  Object.keys(b2bSum).forEach(function (k) { var d = k.split('|')[0]; if (d >= minD && d <= maxD) keys[k] = true; });
+  var list = Object.keys(keys).map(function (k) { var i = k.indexOf('|'); return { d: k.slice(0, i), b: k.slice(i + 1), k: k }; });
+  list.sort(function (x, y) { return x.d < y.d ? -1 : x.d > y.d ? 1 : (x.b < y.b ? -1 : x.b > y.b ? 1 : 0); });
+  var DAY = 86400000, toTime = function (s) { var p = s.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]).getTime(); };
+  list.forEach(function (x) { x.t = toTime(x.d); x.c = ledSum[x.k] || 0; x.has = !!ledHas[x.k]; });
+  // SKU 별 14일 평균 (D: 수불부에 있는 날만, H: 전체)
+  var bySku = {};
+  list.forEach(function (x) { (bySku[x.b] = bySku[x.b] || []).push(x); });
+  Object.keys(bySku).forEach(function (b) {
+    var a = bySku[b]; // 날짜순
+    a.forEach(function (x, i) {
+      var sc = 0, nc = 0;
+      for (var j = i; j >= 0 && a[j].t >= x.t - 13 * DAY; j--) if (a[j].has) { sc += a[j].c; nc++; }
+      x.dAvg = nc ? sc / nc : 0;
+      x.e = x.dAvg * 2;
+      var h = b2bSum[x.k] || 0;
+      x.f = h - 0.8 * Math.max(h - x.e, 0);
+      x.g = x.c + x.f;
+    });
+    a.forEach(function (x, i) {
+      var sg = 0, ng = 0;
+      for (var j = i; j >= 0 && a[j].t >= x.t - 13 * DAY; j--) { sg += a[j].g; ng++; }
+      x.hAvg = ng ? sg / ng : 0;
+    });
+  });
+  var rows = list.map(function (x) { return [new Date(x.t), x.b, x.c, x.dAvg, x.e, x.f, x.g, x.hAvg, '', '', x.has, '', '', '']; });
+  b2b.forEach(function (x, i) { if (rows[i]) { rows[i][11] = x[0]; rows[i][12] = x[1]; rows[i][13] = x[2]; } else rows.push(['', '', '', '', '', '', '', '', '', '', '', x[0], x[1], x[2]]); });
+  if (rows.length) rows[0][9] = list.length;
+  var need = rows.length + 1;
+  if (out.getMaxRows() < need) out.insertRowsAfter(out.getMaxRows(), need - out.getMaxRows());
+  out.getRange(2, 1, Math.max(out.getMaxRows() - 1, 1), 14).clearContent();
+  if (rows.length) {
+    out.getRange(2, 1, rows.length, 14).setValues(rows);
+    out.getRange(2, 1, rows.length, 1).setNumberFormat('yyyy-mm-dd');
+    out.getRange(2, 12, rows.length, 1).setNumberFormat('yyyy-mm-dd');
+  }
+  out.getRange('P1').setValue('※ 스크립트가 값으로 계산 (수불부·예약 재고 관리가 바뀌면 10분 안에 갱신) · ' + rsvFmtDateTime_(new Date()));
+  props.setProperty('RSV_DAILYAVG_FP', fpStr);
+  return rows.length;
+}
+
+/** 메뉴: 일평균 지금 다시 계산 */
+function rsvRefreshDailyAvgNow() {
+  rsvAssertAllowed_();
+  var n = rsvRefreshDailyAvg(true);
+  rsvToast_('[통합_일평균_산출] ' + n + '행 다시 계산');
 }
 
 // 로컬 테스트(Node)용. Apps Script 에서는 무시된다.
