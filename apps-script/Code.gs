@@ -769,7 +769,7 @@ function rsvApplyLayout_(sh) {
 
 /** R·S·T 헤더에 계산 방법 메모 */
 function rsvHeaderNotes_(sh) {
-  sh.getRange(RSV_CONFIG.HEADER_ROW, RSV_COL.freeNow).setNote('[재고관리] 현재고 − 같은 상품의 출고 전 예약재고 합계\n· 예약재고 행: 처리 순번(P)이 자기 이하인 예약재고까지 뺌\n· 홀딩재고 행: 모든 예약재고를 뺌\n음수면 확정 예약이 현재고보다 많다는 뜻');
+  sh.getRange(RSV_CONFIG.HEADER_ROW, RSV_COL.freeNow).setNote('(재계산 때 스크립트가 값으로 기록)\n[재고관리] 현재고 − 같은 상품의 출고 전 예약재고 합계\n· 예약재고 행: 처리 순번(P)이 자기 이하인 예약재고까지 뺌\n· 홀딩재고 행: 모든 예약재고를 뺌\n음수면 확정 예약이 현재고보다 많다는 뜻');
   sh.getRange(RSV_CONFIG.HEADER_ROW, RSV_COL.supply).setNote('홀딩재고 행만 계산\n= 지금 가용재고(R) − 같은 상품에서 순번이 앞선 홀딩재고 수량\n  + [재고관리] 1~3차 입고예정 중 사용 예정일(C) 이전에 들어오는 수량\n이 값이 수량(J) 이상이면 사용 예정일까지 출고 가능');
   sh.getRange(RSV_CONFIG.HEADER_ROW, RSV_COL.volume).setNote('같은 업체(F 업체명, 비어 있으면 E 입고처) 행 중\n재고 분류(K)가 출고 완료이거나 최종 출고 여부(M)가 O 인 수량 합계\n→ 우선순위 마지막 기준(많을수록 앞)');
 }
@@ -952,10 +952,19 @@ function rsvRunAllocation_(opts) {
         result.forEach(function (r) { r.row = moved[r.row]; });
       }
     }
-    // R 지금 가용재고 · S 사용예정일까지 확보 가능 · T 업체 누적 출고량 (수식 — 셀을 눌러 계산 근거를 볼 수 있음)
-    var formulas = [];
-    for (var i = 0; i < n; i++) formulas.push(rsvRstFormulas_(RSV_CONFIG.FIRST_ROW + i));
-    sh.getRange(RSV_CONFIG.FIRST_ROW, RSV_COL.freeNow, n, 3).setFormulas(formulas);
+    // R 지금 가용재고 · S 사용예정일까지 확보 가능 · T 업체 누적 출고량
+    //  값으로 기록 (예전엔 행마다 SUMIFS 수식 3개 → 행이 늘수록 시트 전체가 느려져서 바꿈. 계산 방법은 머리글 메모)
+    var rst = [];
+    for (var i = 0; i < n; i++) rst.push(['', '', '']);
+    result.forEach(function (r, i) {
+      var k = r.row - RSV_CONFIG.FIRST_ROW;
+      if (k < 0 || k >= n || !r.name) return;
+      var st = String(r.newStatus || rows[i].status || '');
+      // 예약 행은 자기 수량까지 뺀 값 (머리글 메모와 같은 기준)
+      var free = r.freeNow === '' ? '' : (st.indexOf('예약재고') === 0 ? r.freeNow - r.qty : r.freeNow);
+      rst[k] = [free, r.supply === '' ? '' : r.supply, r.volume === '' ? '' : r.volume];
+    });
+    sh.getRange(RSV_CONFIG.FIRST_ROW, RSV_COL.freeNow, n, 3).setValues(rst);
     rsvHeaderNotes_(sh);
     rsvWriteBundleSheet_(ss, bundles, now);
     SpreadsheetApp.flush();
